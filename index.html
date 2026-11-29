@@ -351,9 +351,9 @@
   <div class="dropzone" id="dropzone" role="button" tabindex="0"
        aria-label="Add images by clicking or dragging files here">
     <input type="file" id="file-input" class="file-input"
-           accept="image/jpeg,image/png" multiple />
+           accept="image/jpeg,image/png,image/webp,image/gif,image/bmp" multiple />
     <p class="drop-title">Drag &amp; drop images here</p>
-    <p class="drop-hint">or <span class="browse">browse</span> to choose files (JPG or PNG)</p>
+    <p class="drop-hint">or <span class="browse">browse</span> to choose files (JPG, PNG, WebP, GIF, BMP)</p>
     <p class="drop-count"><span id="count">0</span> / 20 added</p>
   </div>
 
@@ -366,6 +366,8 @@
       <select id="format" class="slider">
         <option value="webp" selected>WebP</option>
         <option value="avif">AVIF (smaller, slower)</option>
+        <option value="png">PNG (lossless)</option>
+        <option value="jpeg">JPEG</option>
       </select>
     </div>
     <p class="drop-hint hidden" id="avif-note" style="margin: 8px 0 16px;">
@@ -416,7 +418,7 @@
 
   <ul class="list" id="list"></ul>
 
-  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: green-text</span></footer>
+  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: multi-format-io</span></footer>
 </div>
 
 <div class="modal-overlay hidden" id="compare-modal">
@@ -440,7 +442,7 @@
   'use strict';
 
   var MAX_IMAGES = 20;
-  var ACCEPTED_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
+  var ACCEPTED_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/bmp'];
 
   // State
   var items = [];        // { id, file, name, inputSize, status, outputBlob, outputUrl, outputSize, message }
@@ -541,7 +543,9 @@
   // (~3.4 MB) is only fetched the first time someone actually picks it.
   var FORMATS = {
     webp: { mime: 'image/webp', ext: 'webp', module: './vendor/jsquash-webp/encode.js' },
-    avif: { mime: 'image/avif', ext: 'avif', module: './vendor/jsquash-avif/encode.js' }
+    avif: { mime: 'image/avif', ext: 'avif', module: './vendor/jsquash-avif/encode.js' },
+    png:  { mime: 'image/png',  ext: 'png' },   // native canvas, lossless
+    jpeg: { mime: 'image/jpeg', ext: 'jpg' }    // native canvas, lossy
   };
   var encoders = { webp: { promise: null, fn: null }, avif: { promise: null, fn: null } };
 
@@ -549,6 +553,9 @@
   // null if it can't run here (WebP then falls back to the canvas encoder;
   // AVIF has no fallback and will surface an error).
   function loadEncoder(format) {
+    // Native canvas formats (PNG, JPEG) have no WASM encoder — resolve to null
+    // so encodeCanvas uses the browser's built-in canvas.toBlob.
+    if (!FORMATS[format].module) return Promise.resolve(null);
     var slot = encoders[format];
     if (slot.promise) return slot.promise;
     slot.promise = import(FORMATS[format].module)
@@ -588,17 +595,17 @@
           return new Blob([buf], { type: info.mime });
         });
       }
-      // No real encoder available. WebP can fall back to the browser's canvas
-      // encoder (no true lossless there); AVIF cannot be encoded by canvas.
-      if (format !== 'webp') {
+      // No WASM encoder. AVIF has no native fallback; PNG/JPEG (and a WebP
+      // fallback) are encoded by the browser's canvas.toBlob.
+      if (format === 'avif') {
         throw new Error('AVIF encoding is not supported in this browser');
       }
       var q = opts.lossless ? 1 : opts.quality / 100;
       return new Promise(function (resolve, reject) {
         canvas.toBlob(function (blob) {
           if (blob) resolve(blob);
-          else reject(new Error('WebP not supported by this browser'));
-        }, 'image/webp', q);
+          else reject(new Error(format.toUpperCase() + ' is not supported by this browser'));
+        }, info.mime, q);
       });
     });
   }
@@ -632,6 +639,13 @@
       var ctx = canvas.getContext('2d');
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
+
+      // JPEG has no alpha channel: flatten transparency onto white instead of
+      // the default black, so transparent PNGs/WebPs convert cleanly.
+      if (opts.format === 'jpeg') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+      }
 
       // Draw centered, applying flip (screen space) then rotation.
       ctx.translate(cw / 2, ch / 2);
@@ -681,7 +695,7 @@
     }
 
     if (overflow) showError('You can convert up to ' + MAX_IMAGES + ' images at once.');
-    else if (rejected > 0) showError(rejected + ' file(s) skipped. Only JPG and PNG images are supported.');
+    else if (rejected > 0) showError(rejected + ' file(s) skipped. Supported inputs: JPG, PNG, WebP, GIF, BMP.');
 
     render();
   }
@@ -775,6 +789,9 @@
 
   // Resolve true only if a worker can actually encode the given format here.
   function ensureWorkerFormat(format) {
+    // Native canvas formats (PNG/JPEG) encode instantly on the main thread —
+    // no worker needed.
+    if (!FORMATS[format].module) return Promise.resolve(false);
     if (workerFormatOk[format] !== null) return Promise.resolve(workerFormatOk[format]);
     var pool = getWorkerPool();
     if (!pool) { workerFormatOk[format] = false; return Promise.resolve(false); }
