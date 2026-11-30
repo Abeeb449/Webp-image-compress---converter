@@ -411,6 +411,7 @@
   <div class="actions">
     <button class="btn btn-primary" id="convert-btn" disabled>Convert to WebP</button>
     <button class="btn btn-secondary hidden" id="download-zip-btn">Download all (.zip)</button>
+    <button class="btn btn-secondary hidden" id="download-pdf-btn">Download all (.pdf)</button>
     <button class="btn btn-secondary hidden" id="clear-btn">Clear</button>
   </div>
 
@@ -418,7 +419,7 @@
 
   <ul class="list" id="list"></ul>
 
-  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: multi-format-io</span></footer>
+  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: image-to-pdf</span></footer>
 </div>
 
 <div class="modal-overlay hidden" id="compare-modal">
@@ -448,6 +449,7 @@
   var items = [];        // { id, file, name, inputSize, status, outputBlob, outputUrl, outputSize, message }
   var isConverting = false;
   var isZipping = false;
+  var isPdfBusy = false;
   var rotation = 0;        // 0 | 90 | 180 | 270 (degrees clockwise)
   var flipH = false;
   var flipV = false;
@@ -472,6 +474,7 @@
   var xformStateEl = document.getElementById('xform-state');
   var convertBtn = document.getElementById('convert-btn');
   var downloadZipBtn = document.getElementById('download-zip-btn');
+  var downloadPdfBtn = document.getElementById('download-pdf-btn');
   var clearBtn = document.getElementById('clear-btn');
   var summaryEl = document.getElementById('summary');
   var listEl = document.getElementById('list');
@@ -1057,6 +1060,114 @@
     });
   }
 
+  // --- Images → PDF (one image per page) -----------------------------------
+  // Decode an output blob and re-encode it as a JPEG for PDF embedding (PDF's
+  // DCTDecode takes JPEG bytes directly). Transparency flattens to white.
+  function blobToJpegPage(blob) {
+    return loadImage(blob).then(function (im) {
+      var c = document.createElement('canvas');
+      c.width = im.width; c.height = im.height;
+      var ctx = c.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(im.source, 0, 0);
+      im.close();
+      return new Promise(function (resolve, reject) {
+        c.toBlob(function (b) {
+          if (!b) { reject(new Error('JPEG encode failed')); return; }
+          b.arrayBuffer().then(function (ab) {
+            resolve({ jpeg: new Uint8Array(ab), width: c.width, height: c.height });
+          }, reject);
+        }, 'image/jpeg', 0.92);
+      });
+    });
+  }
+
+  // Minimal, dependency-free PDF writer: one JPEG image per page, page sized to
+  // the image. pages: [{ jpeg: Uint8Array, width, height }] -> Blob.
+  function buildPdf(pages) {
+    var enc = new TextEncoder();
+    var chunks = [];
+    var len = 0;
+    function put(x) {
+      var b = (x instanceof Uint8Array) ? x : enc.encode(x);
+      chunks.push(b); len += b.length;
+    }
+    var offsets = [];
+    function obj(n) { offsets[n] = len; put(n + ' 0 obj\n'); }
+
+    var N = pages.length;
+    var count = 2 + 3 * N;
+
+    put('%PDF-1.4\n');
+    put(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+
+    obj(1); put('<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    var kids = [];
+    for (var i = 0; i < N; i++) kids.push((3 + i * 3) + ' 0 R');
+    obj(2); put('<< /Type /Pages /Kids [' + kids.join(' ') + '] /Count ' + N + ' >>\nendobj\n');
+
+    for (var j = 0; j < N; j++) {
+      var p = pages[j];
+      var pageN = 3 + j * 3, contentN = 4 + j * 3, imgN = 5 + j * 3;
+      var W = p.width, H = p.height;
+
+      obj(pageN);
+      put('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + W + ' ' + H + '] ' +
+          '/Resources << /XObject << /Im0 ' + imgN + ' 0 R >> >> /Contents ' + contentN + ' 0 R >>\nendobj\n');
+
+      var content = 'q\n' + W + ' 0 0 ' + H + ' 0 0 cm\n/Im0 Do\nQ\n';
+      obj(contentN);
+      put('<< /Length ' + content.length + ' >>\nstream\n'); put(content); put('endstream\nendobj\n');
+
+      obj(imgN);
+      put('<< /Type /XObject /Subtype /Image /Width ' + p.width + ' /Height ' + p.height +
+          ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + p.jpeg.length + ' >>\nstream\n');
+      put(p.jpeg); put('\nendstream\nendobj\n');
+    }
+
+    var xrefStart = len;
+    put('xref\n0 ' + (count + 1) + '\n');
+    put('0000000000 65535 f \n');
+    for (var k = 1; k <= count; k++) {
+      put(('0000000000' + (offsets[k] || 0)).slice(-10) + ' 00000 n \n');
+    }
+    put('trailer\n<< /Size ' + (count + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefStart + '\n%%EOF\n');
+
+    var out = new Uint8Array(len);
+    var pos = 0;
+    for (var m = 0; m < chunks.length; m++) { out.set(chunks[m], pos); pos += chunks[m].length; }
+    return new Blob([out], { type: 'application/pdf' });
+  }
+
+  function downloadPdf() {
+    var doneItems = items.filter(function (it) { return it.status === 'done'; });
+    if (!doneItems.length) return;
+
+    isPdfBusy = true;
+    downloadPdfBtn.disabled = true;
+    downloadPdfBtn.textContent = 'Making PDF…';
+
+    // Decode one at a time to keep memory bounded for large batches.
+    var pages = [];
+    var chain = Promise.resolve();
+    doneItems.forEach(function (item) {
+      chain = chain.then(function () {
+        return blobToJpegPage(item.outputBlob).then(function (page) { pages.push(page); });
+      });
+    });
+    chain.then(function () {
+      triggerDownload(buildPdf(pages), 'images.pdf');
+    }).catch(function (err) {
+      showError('Could not create PDF: ' + err.message);
+    }).then(function () {
+      isPdfBusy = false;
+      downloadPdfBtn.disabled = false;
+      downloadPdfBtn.textContent = 'Download all (.pdf) (' + doneItems.length + ')';
+    });
+  }
+
   function indexOfId(id) {
     for (var i = 0; i < items.length; i++) {
       if (items[i].id === id) return i;
@@ -1159,6 +1270,12 @@
     if (!isZipping) {
       downloadZipBtn.disabled = isConverting;
       downloadZipBtn.textContent = 'Download all (.zip) (' + doneItems.length + ')';
+    }
+    downloadPdfBtn.classList.toggle('hidden', doneItems.length === 0);
+    // Leave the PDF button alone while it's actively building.
+    if (!isPdfBusy) {
+      downloadPdfBtn.disabled = isConverting;
+      downloadPdfBtn.textContent = 'Download all (.pdf) (' + doneItems.length + ')';
     }
     clearBtn.classList.toggle('hidden', items.length === 0);
     clearBtn.disabled = isConverting;
@@ -1364,6 +1481,7 @@
 
   convertBtn.addEventListener('click', convertAll);
   downloadZipBtn.addEventListener('click', downloadZip);
+  downloadPdfBtn.addEventListener('click', downloadPdf);
   clearBtn.addEventListener('click', clearAll);
 
   // --- Before/after comparison modal ---
