@@ -368,6 +368,7 @@
         <option value="avif">AVIF (smaller, slower)</option>
         <option value="png">PNG (lossless)</option>
         <option value="jpeg">JPEG</option>
+        <option value="ico">ICO (favicon, 16/32/48)</option>
       </select>
     </div>
     <p class="drop-hint hidden" id="avif-note" style="margin: 8px 0 16px;">
@@ -419,7 +420,7 @@
 
   <ul class="list" id="list"></ul>
 
-  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: image-to-pdf</span></footer>
+  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: ico-favicon</span></footer>
 </div>
 
 <div class="modal-overlay hidden" id="compare-modal">
@@ -548,7 +549,8 @@
     webp: { mime: 'image/webp', ext: 'webp', module: './vendor/jsquash-webp/encode.js' },
     avif: { mime: 'image/avif', ext: 'avif', module: './vendor/jsquash-avif/encode.js' },
     png:  { mime: 'image/png',  ext: 'png' },   // native canvas, lossless
-    jpeg: { mime: 'image/jpeg', ext: 'jpg' }    // native canvas, lossy
+    jpeg: { mime: 'image/jpeg', ext: 'jpg' },   // native canvas, lossy
+    ico:  { mime: 'image/x-icon', ext: 'ico' }  // favicon (multi-size PNG ICO)
   };
   var encoders = { webp: { promise: null, fn: null }, avif: { promise: null, fn: null } };
 
@@ -665,9 +667,66 @@
 
   // Convert a File to the chosen format, applying rotate/flip/resize.
   function convertImage(file, opts) {
+    if (opts.format === 'ico') return convertToIco(file, opts);
     return drawTransformed(file, opts).then(function (canvas) {
       return encodeCanvas(canvas, opts);
     });
+  }
+
+  // ICO favicon: render the (transformed) image at standard sizes, PNG-encode
+  // each, and pack them into a single multi-size .ico. All client-side.
+  var ICO_SIZES = [16, 32, 48];
+  function convertToIco(file, opts) {
+    return drawTransformed(file, opts).then(function (src) {
+      var tasks = ICO_SIZES.map(function (size) {
+        var c = document.createElement('canvas');
+        c.width = size; c.height = size;
+        var ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        // Fit the whole image, centered, preserving aspect (transparent pad).
+        var scale = Math.min(size / src.width, size / src.height);
+        var dw = Math.max(1, Math.round(src.width * scale));
+        var dh = Math.max(1, Math.round(src.height * scale));
+        ctx.drawImage(src, Math.floor((size - dw) / 2), Math.floor((size - dh) / 2), dw, dh);
+        return new Promise(function (resolve, reject) {
+          c.toBlob(function (b) {
+            if (!b) { reject(new Error('PNG encode failed')); return; }
+            b.arrayBuffer().then(function (ab) {
+              resolve({ size: size, png: new Uint8Array(ab) });
+            }, reject);
+          }, 'image/png');
+        });
+      });
+      return Promise.all(tasks).then(buildIco);
+    });
+  }
+
+  // entries: [{ size, png: Uint8Array }] -> ICO Blob (PNG-in-ICO, Vista+).
+  function buildIco(entries) {
+    var count = entries.length;
+    var headerSize = 6 + 16 * count;
+    var totalData = entries.reduce(function (s, e) { return s + e.png.length; }, 0);
+    var buf = new Uint8Array(headerSize + totalData);
+    var dv = new DataView(buf.buffer);
+    dv.setUint16(0, 0, true);      // reserved
+    dv.setUint16(2, 1, true);      // type = icon
+    dv.setUint16(4, count, true);  // image count
+    var offset = headerSize;
+    entries.forEach(function (e, i) {
+      var o = 6 + 16 * i;
+      buf[o] = e.size >= 256 ? 0 : e.size;      // width (0 = 256)
+      buf[o + 1] = e.size >= 256 ? 0 : e.size;  // height
+      buf[o + 2] = 0;  // palette colors
+      buf[o + 3] = 0;  // reserved
+      dv.setUint16(o + 4, 1, true);              // color planes
+      dv.setUint16(o + 6, 32, true);             // bits per pixel
+      dv.setUint32(o + 8, e.png.length, true);   // bytes in resource
+      dv.setUint32(o + 12, offset, true);        // image offset
+      buf.set(e.png, offset);
+      offset += e.png.length;
+    });
+    return new Blob([buf], { type: 'image/x-icon' });
   }
 
   // Add files to the queue.
