@@ -335,6 +335,31 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
   }
+
+  /* File ⇄ Base64 tool */
+  .tools {
+    margin-top: 40px; border: 1px solid var(--border); border-radius: 10px;
+    background: #fff;
+  }
+  .tools > summary {
+    cursor: pointer; padding: 16px 20px; font-size: 14px; font-weight: 600;
+    list-style: none; color: var(--black); user-select: none;
+  }
+  .tools > summary::-webkit-details-marker { display: none; }
+  .tools > summary::before { content: "▸ "; color: var(--green); }
+  .tools[open] > summary::before { content: "▾ "; }
+  .tools-body { padding: 0 20px 20px; }
+  .tools-row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .tools-text {
+    width: 100%; min-height: 120px; margin-top: 8px; padding: 12px;
+    border: 1px solid var(--border); border-radius: 6px; resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; line-height: 1.4; color: var(--black); background: var(--bg);
+    word-break: break-all;
+  }
+  .tools-text:focus-visible { outline: none; border-color: var(--black); }
+  .tools-foot { display: flex; align-items: center; gap: 14px; margin-top: 10px; }
+  .tools-status { font-size: 13px; color: var(--gray); }
 </style>
 </head>
 <body>
@@ -420,7 +445,29 @@
 
   <ul class="list" id="list"></ul>
 
-  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: ico-favicon</span></footer>
+  <details class="tools">
+    <summary>File &rlarr; Base64 / Data URL</summary>
+    <div class="tools-body">
+      <p class="drop-hint" style="margin:0 0 12px;">Encode any file to Base64 (or a <code>data:</code> URL), or paste Base64 / a data URL to decode it back to a file. Runs entirely in your browser.</p>
+      <div class="tools-row">
+        <label class="btn btn-secondary" for="b64-file" style="cursor:pointer;">Encode a file…</label>
+        <input type="file" id="b64-file" class="file-input" />
+        <button class="btn btn-secondary" id="b64-decode" type="button">Decode &amp; download</button>
+      </div>
+      <label class="checkbox-row" style="margin:16px 0 8px;">
+        <input type="checkbox" id="b64-dataurl" checked />
+        <span>Include <code>data:</code> URL prefix (uncheck for raw Base64)</span>
+      </label>
+      <textarea id="b64-text" class="tools-text" spellcheck="false"
+                placeholder="Base64 / data: URL appears here after encoding — or paste one here to decode…"></textarea>
+      <div class="tools-foot">
+        <button class="download-btn" id="b64-copy" type="button">Copy</button>
+        <span class="tools-status" id="b64-status"></span>
+      </div>
+    </div>
+  </details>
+
+  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: base64-tool</span></footer>
 </div>
 
 <div class="modal-overlay hidden" id="compare-modal">
@@ -1605,6 +1652,109 @@
   window.addEventListener('beforeunload', function () {
     items.forEach(function (it) { if (it.outputUrl) URL.revokeObjectURL(it.outputUrl); });
   });
+
+  // --- File ⇄ Base64 / Data URL tool (self-contained) ---
+  (function setupBase64Tool() {
+    var fileInput = document.getElementById('b64-file');
+    var decodeBtn = document.getElementById('b64-decode');
+    var dataUrlChk = document.getElementById('b64-dataurl');
+    var textEl = document.getElementById('b64-text');
+    var copyBtn = document.getElementById('b64-copy');
+    var statusEl = document.getElementById('b64-status');
+    if (!fileInput) return;
+
+    var lastName = '';     // original filename when encoding (for round-trip name)
+    var lastDataUrl = '';  // full data URL of the last encoded file
+
+    function setStatus(msg) { statusEl.textContent = msg || ''; }
+
+    var EXT = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+      'image/svg+xml': 'svg', 'image/x-icon': 'ico', 'application/pdf': 'pdf',
+      'application/json': 'json', 'text/plain': 'txt', 'text/html': 'html',
+      'text/csv': 'csv', 'application/zip': 'zip'
+    };
+
+    function refreshText() {
+      if (!lastDataUrl) return;
+      if (dataUrlChk.checked) {
+        textEl.value = lastDataUrl;
+      } else {
+        var comma = lastDataUrl.indexOf(',');
+        textEl.value = comma >= 0 ? lastDataUrl.slice(comma + 1) : lastDataUrl;
+      }
+    }
+
+    function b64ToBytes(b64) {
+      var bin = atob(b64.replace(/\s+/g, ''));
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
+    function downloadDecoded(blob, mime) {
+      var ext = EXT[mime] ||
+        (mime.indexOf('/') >= 0 ? mime.split('/')[1].replace(/[^a-z0-9]+/gi, '') : '') || 'bin';
+      var base = (lastName && lastName.indexOf('.') >= 0) ? lastName.replace(/\.[^.]+$/, '') : 'decoded';
+      triggerDownload(blob, base + '.' + ext);
+      setStatus('Downloaded ' + base + '.' + ext + ' (' + formatBytes(blob.size) + ')');
+    }
+
+    fileInput.addEventListener('change', function (e) {
+      var file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      lastName = file.name || '';
+      setStatus('Encoding…');
+      var reader = new FileReader();
+      reader.onload = function () {
+        lastDataUrl = String(reader.result || '');
+        refreshText();
+        setStatus('Encoded ' + (file.name || 'file') + ' (' + formatBytes(file.size) + ')');
+      };
+      reader.onerror = function () { setStatus('Could not read that file.'); };
+      reader.readAsDataURL(file);
+    });
+
+    dataUrlChk.addEventListener('change', refreshText);
+
+    decodeBtn.addEventListener('click', function () {
+      var text = (textEl.value || '').trim();
+      if (!text) { setStatus('Paste Base64 or a data: URL first.'); return; }
+      var mime = 'application/octet-stream';
+      var b64 = text;
+      var m = /^data:([^;,]*)(;base64)?,/i.exec(text);
+      if (m) {
+        if (m[1]) mime = m[1];
+        b64 = text.slice(m[0].length);
+        if (!m[2]) { // percent-encoded (non-base64) data URL
+          try {
+            var raw = new TextEncoder().encode(decodeURIComponent(b64));
+            downloadDecoded(new Blob([raw], { type: mime }), mime);
+          } catch (err) { setStatus('Invalid data URL.'); }
+          return;
+        }
+      }
+      try {
+        downloadDecoded(new Blob([b64ToBytes(b64)], { type: mime }), mime);
+      } catch (err) {
+        setStatus('That does not look like valid Base64.');
+      }
+    });
+
+    copyBtn.addEventListener('click', function () {
+      if (!textEl.value) { setStatus('Nothing to copy yet.'); return; }
+      function fallback() {
+        textEl.focus(); textEl.select();
+        try { document.execCommand('copy'); setStatus('Copied to clipboard.'); }
+        catch (e) { setStatus('Select the text and copy manually.'); }
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(textEl.value)
+          .then(function () { setStatus('Copied to clipboard.'); }, fallback);
+      } else { fallback(); }
+    });
+  })();
 
   render();
 
