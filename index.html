@@ -376,9 +376,9 @@
   <div class="dropzone" id="dropzone" role="button" tabindex="0"
        aria-label="Add images by clicking or dragging files here">
     <input type="file" id="file-input" class="file-input"
-           accept="image/jpeg,image/png,image/webp,image/gif,image/bmp" multiple />
+           accept="image/jpeg,image/png,image/webp,image/gif,image/bmp,image/svg+xml,.svg" multiple />
     <p class="drop-title">Drag &amp; drop images here</p>
-    <p class="drop-hint">or <span class="browse">browse</span> to choose files (JPG, PNG, WebP, GIF, BMP)</p>
+    <p class="drop-hint">or <span class="browse">browse</span> to choose files (JPG, PNG, WebP, GIF, BMP, SVG)</p>
     <p class="drop-count"><span id="count">0</span> / 20 added</p>
   </div>
 
@@ -467,7 +467,7 @@
     </div>
   </details>
 
-  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: base64-tool</span></footer>
+  <footer>Runs entirely in your browser. No images are uploaded anywhere. <span style="opacity:0.7">· build: svg-to-png</span></footer>
 </div>
 
 <div class="modal-overlay hidden" id="compare-modal">
@@ -491,7 +491,7 @@
   'use strict';
 
   var MAX_IMAGES = 20;
-  var ACCEPTED_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/bmp'];
+  var ACCEPTED_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/svg+xml'];
 
   // State
   var items = [];        // { id, file, name, inputSize, status, outputBlob, outputUrl, outputSize, message }
@@ -554,6 +554,11 @@
   // photos (JPEGs with an Orientation tag) come out upright deterministically.
   // Falls back to an <img> element (which modern browsers also auto-orient).
   function loadImage(file) {
+    // SVG is vector: rasterize it via an <img> at a good size (createImageBitmap
+    // handles SVG inconsistently across browsers).
+    if (file && (file.type === 'image/svg+xml' || /\.svg$/i.test(file.name || ''))) {
+      return loadSvg(file);
+    }
     if (typeof createImageBitmap === 'function') {
       try {
         return createImageBitmap(file, { imageOrientation: 'from-image' })
@@ -569,6 +574,34 @@
       }
     }
     return loadImageElement(file);
+  }
+
+  // Rasterize an SVG. Uses the SVG's intrinsic width/height or viewBox ratio;
+  // small/dimensionless SVGs are scaled up to ~1024px so the raster is usable
+  // (vector stays crisp when scaled). The Resize option can cap it afterwards.
+  var SVG_TARGET = 1024;
+  function loadSvg(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var w = img.naturalWidth || 0;
+        var h = img.naturalHeight || 0;
+        if (!w || !h) { w = SVG_TARGET; h = SVG_TARGET; }
+        var longest = Math.max(w, h);
+        if (longest < SVG_TARGET) {
+          var s = SVG_TARGET / longest;
+          w = Math.round(w * s);
+          h = Math.round(h * s);
+        }
+        resolve({ source: img, width: w, height: h, close: function () { URL.revokeObjectURL(url); } });
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('Failed to load SVG'));
+      };
+      img.src = url;
+    });
   }
 
   function loadImageElement(file) {
@@ -804,7 +837,7 @@
     }
 
     if (overflow) showError('You can convert up to ' + MAX_IMAGES + ' images at once.');
-    else if (rejected > 0) showError(rejected + ' file(s) skipped. Supported inputs: JPG, PNG, WebP, GIF, BMP.');
+    else if (rejected > 0) showError(rejected + ' file(s) skipped. Supported inputs: JPG, PNG, WebP, GIF, BMP, SVG.');
 
     render();
   }
